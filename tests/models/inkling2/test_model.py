@@ -76,28 +76,35 @@ TINY_CONFIG: dict[str, Any] = {
         "target_layer_ids": [1, 2],
     },
 }
-# Experts default to NVFP4; ROCm runs MXFP8 experts only.
-MXFP8_QUANT_CONFIG = {
-    "quant_method": "inkling2",
-    "model": {
-        "parameter_groups": [
-            {
-                "compute_dtype": "mxfp8",
-                "tensors": [
-                    f"model.llm.layers.{layer}.mlp.experts.{name}"
-                    for layer in range(NUM_LAYERS)
-                    for name in ("w13_weight", "w2_weight")
-                ],
-            }
-        ]
-    },
-}
+
+
+def _mxfp8_quant_config(num_layers: int) -> dict[str, Any]:
+    """Every layer's experts MXFP8 (they default to NVFP4)."""
+    return {
+        "quant_method": "inkling2",
+        "model": {
+            "parameter_groups": [
+                {
+                    "compute_dtype": "mxfp8",
+                    "tensors": [
+                        f"model.llm.layers.{layer}.mlp.experts.{name}"
+                        for layer in range(num_layers)
+                        for name in ("w13_weight", "w2_weight")
+                    ],
+                }
+            ]
+        },
+    }
 
 
 def _write_model(path, config: dict[str, Any]) -> str:
     (path / "config.json").write_text(json.dumps(config))
     if _is_rocm:
-        (path / "hf_quant_config.json").write_text(json.dumps(MXFP8_QUANT_CONFIG))
+        # ROCm runs MXFP8 experts only.
+        num_layers = config["text_config"]["num_hidden_layers"]
+        (path / "hf_quant_config.json").write_text(
+            json.dumps(_mxfp8_quant_config(num_layers))
+        )
     return str(path)
 
 
@@ -132,7 +139,7 @@ TINY_LOOP_CONFIG: dict[str, Any] = {
 
 
 def _tiny_looped_llm(tmp_path, text_overrides: dict[str, Any]) -> LLM:
-    (tmp_path / "config.json").write_text(json.dumps(TINY_LOOP_CONFIG))
+    _write_model(tmp_path, TINY_LOOP_CONFIG)
     return LLM(
         model=str(tmp_path),
         load_format="dummy",
@@ -164,7 +171,6 @@ def _prompt_logprobs(llm: LLM, prompt: list[int]) -> list[float]:
     ]
 
 
-@pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
 @pytest.mark.parametrize("text_overrides", [{}, {"loop_num_passes": 1}])
 def test_tiny_looped_model_decode_matches_prefill(tmp_path, text_overrides):
     """Each loop pass keeps its own KV and conv-state caches: greedy decode
@@ -194,7 +200,6 @@ def test_tiny_looped_model_decode_matches_prefill(tmp_path, text_overrides):
         assert prefill[token].rank == 1
 
 
-@pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
 def test_tiny_looped_model_shared_cache(tmp_path):
     """With one KV cache shared by the loop passes, a single prefill (each
     pass writes its K/V before reading them) gives the per-pass caches'
@@ -292,8 +297,6 @@ def test_tiny_model_generates(
     paged KV and conv-state caches and CUDA graphs, optionally speculating
     with the DSpark draft (target feature capture, draft KV and graphs).
     Probabilistic drafting caches the draft's bf16 logits for rejection."""
-    if looped and _is_rocm:
-        pytest.skip("ROCm runs no looped checkpoints")
     model = _write_model(tmp_path, TINY_LOOP_CONFIG if looped else TINY_CONFIG)
     llm = LLM(
         speculative_config=(
