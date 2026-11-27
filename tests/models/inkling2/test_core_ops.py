@@ -19,21 +19,19 @@ from vllm.models.inkling2 import (
     shift_rel_proj,
     short_conv,
 )
+from vllm.models.inkling2.amd import supported_arch as _rocm_supported_arch
 from vllm.models.inkling2.nvidia.ops.conv_mix import conv_mix
 from vllm.platforms import current_platform
+
+_cuda_sm12x = (
+    current_platform.is_cuda() and current_platform.is_device_capability_family(120)
+)
 
 _is_rocm = current_platform.is_rocm()
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or (
-        _is_rocm
-        and not (
-            current_platform.is_device_capability(94)
-            or current_platform.is_device_capability(95)
-        )
-    ),
-    reason="needs CUDA, gfx942 or gfx950",
+    not torch.cuda.is_available() or (_is_rocm and not (_rocm_supported_arch())),
+    reason="needs CUDA, gfx942, gfx950 or RDNA4",
 )
 
 DEVICE = "cuda"
@@ -653,9 +651,7 @@ def test_attention_prologue_stores_low_precision_kv_without_touching_padding(
     torch.testing.assert_close(kv.float(), expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize(
-    "tokens", [1, 4, 8, 16] if current_platform.is_device_capability_family(120) else []
-)
+@pytest.mark.parametrize("tokens", [1, 4, 8, 16] if _cuda_sm12x else [])
 @pytest.mark.parametrize("shape", [(131, 130), (6552, 2304)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_sm12x_ll_gemm_projection_and_graph(tokens, shape, dtype):

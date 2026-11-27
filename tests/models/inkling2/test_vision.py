@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 
 from vllm.models.inkling2 import Inkling2VisionEncoder, gather_patches
+from vllm.models.inkling2.amd import supported_arch as _rocm_supported_arch
 from vllm.platforms import current_platform
 
 # The normalization constants of the platform's encoder.
@@ -22,14 +23,8 @@ _PROCESSOR_CLIP_STD = _vision._PROCESSOR_CLIP_STD
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.cuda.get_device_capability()[0] not in (9, 10, 12)
-    or (
-        current_platform.is_rocm()
-        and not (
-            current_platform.is_device_capability(94)
-            or current_platform.is_device_capability(95)
-        )
-    ),
-    reason="needs a Hopper or Blackwell GPU, or gfx942 or gfx950",
+    or (current_platform.is_rocm() and not (_rocm_supported_arch())),
+    reason="needs a Hopper or Blackwell GPU, or gfx942, gfx950 or RDNA4",
 )
 
 CONFIG = {

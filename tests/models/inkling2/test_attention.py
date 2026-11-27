@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from vllm.models.inkling.nvidia.ops.fa4_rel_attention import bucket_max_seqlen_q
+from vllm.models.inkling2.amd import supported_arch as _rocm_supported_arch
 from vllm.platforms import current_platform
 
 _cap = current_platform.get_device_capability() if current_platform.is_cuda() else None
@@ -23,16 +24,13 @@ requires_sm90 = pytest.mark.skipif(
     not _sm90, reason="Inkling2 attention requires Hopper or Blackwell"
 )
 _is_rocm = current_platform.is_rocm()
-_gfx950 = _is_rocm and (
-    current_platform.is_device_capability(94)
-    or current_platform.is_device_capability(95)
-)
+_gfx950 = _is_rocm and (_rocm_supported_arch())
 requires_rocm = pytest.mark.skipif(
-    not _gfx950, reason="ROCm Triton attention requires gfx942 or gfx950"
+    not _gfx950, reason="ROCm Triton attention requires gfx942, gfx950 or RDNA4"
 )
 requires_rel_attention = pytest.mark.skipif(
     not (_sm90 or _gfx950),
-    reason="Inkling2 attention requires Hopper, Blackwell, gfx942 or gfx950",
+    reason="Inkling2 attention requires Hopper, Blackwell, gfx942, gfx950 or RDNA4",
 )
 
 HEAD_DIM = 128
@@ -634,7 +632,7 @@ def test_inkling2_decode_graph_replays_smaller_batch(is_local, num_splits):
 
 @pytest.mark.skipif(
     not (current_platform.is_cuda() or _gfx950),
-    reason="requires CUDA, gfx942 or gfx950",
+    reason="requires CUDA, gfx942, gfx950 or RDNA4",
 )
 @pytest.mark.parametrize("num_tokens", [1, 300])
 def test_gate_sink(num_tokens):
