@@ -828,6 +828,38 @@ def test_token_tiles_match(dist_init, monkeypatch, fmt: str, tokens: int, a16: b
         torch.testing.assert_close(run(tile), expected, atol=0, rtol=0)
 
 
+@pytest.mark.skipif(not _is_rocm, reason="ROCm expert kernels")
+@pytest.mark.parametrize("a16", A16)
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_new_token_counts_reuse_compiled_kernels(dist_init, fmt: str, a16: bool):
+    """Batches of new sizes within one token tile run the kernels compiled
+    for the first: no per-batch value is a constexpr (each new size would
+    compile kernels, seconds per prefill)."""
+    moe = _build_moe(fmt, _random_moe_weights(fmt), a16)
+    route_module = import_module(f"{_PACKAGE}.ops.moe")
+    kernels = [
+        route_module._fused_route_kernel,
+        route_module._route_tokens_kernel,
+        nvfp4_bmm._a16_gemm_kernel,
+        nvfp4_bmm._a16_gemv_kernel,
+        nvfp4_bmm._nvfp4_gemm_kernel,
+    ]
+
+    def compiled() -> int:
+        return sum(len(cache[0]) for k in kernels for cache in k.device_caches.values())
+
+    # Within each tile (and the decode GEMV's power-of-two rows): the fused
+    # (<= 4 tokens) and routed paths.
+    for sizes in ([3, 4], [70, 97, 113], [200, 233, 301], [900, 1500, 2047]):
+        moe(torch.randn(sizes[0], 512, device="cuda").bfloat16())
+        torch.accelerator.synchronize()
+        before = compiled()
+        for tokens in sizes[1:]:
+            moe(torch.randn(tokens, 512, device="cuda").bfloat16())
+        torch.accelerator.synchronize()
+        assert compiled() == before, f"recompiled for token counts {sizes[1:]}"
+
+
 def _nan_filled(empty):
     def wrapper(*args, **kwargs):
         out = empty(*args, **kwargs)
