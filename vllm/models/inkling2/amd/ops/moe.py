@@ -179,7 +179,8 @@ def _place_experts(
     NUM_LOCAL: tl.constexpr,
     LOCAL_POW2: tl.constexpr,
     TILE: tl.constexpr,
-    MAX_CTAS: tl.constexpr,
+    max_ctas,
+    CTAS_POW2: tl.constexpr,
 ):
     """Lays out the experts' rows (`Counts`, then reset) in `TILE`-row
     tiles: stores each expert's first layout row, first routed row and end
@@ -195,12 +196,12 @@ def _place_experts(
     tl.store(Starts + 2 * LOCAL_POW2 + experts, starts + counts)
     tl.store(Counts + experts, 0, mask)
     num_tiles = tl.max(tile_ends, 0)
-    tl.store(Tiles + 2 * MAX_CTAS, num_tiles)
-    tl.store(Tiles + 2 * MAX_CTAS + 1, num_tiles * TILE)
-    tl.store(Tiles + 2 * MAX_CTAS + 2, tl.sum(counts, 0))
+    tl.store(Tiles + 2 * max_ctas, num_tiles)
+    tl.store(Tiles + 2 * max_ctas + 1, num_tiles * TILE)
+    tl.store(Tiles + 2 * max_ctas + 2, tl.sum(counts, 0))
     # The expert of each tile: mark each expert's first tile, then take the
     # running maximum. Tiles past the last are left as they are.
-    ctas = tl.arange(0, triton.next_power_of_2(MAX_CTAS))
+    ctas = tl.arange(0, CTAS_POW2)
     tl.store(Tiles + ctas, 0, ctas < num_tiles)
     tl.debug_barrier()
     tl.store(Tiles + tile_ends - tiles, experts, tiles > 0)
@@ -212,7 +213,7 @@ def _place_experts(
     )
     tl.store(Tiles + ctas, expert, ctas < num_tiles)
     tl.store(
-        Tiles + MAX_CTAS + ctas, tl.minimum((ctas + 1) * TILE, end), ctas < num_tiles
+        Tiles + max_ctas + ctas, tl.minimum((ctas + 1) * TILE, end), ctas < num_tiles
     )
 
 
@@ -255,7 +256,7 @@ def _place_token(
     token,
     TOPK: tl.constexpr,
     TILE: tl.constexpr,
-    MAX_CTAS: tl.constexpr,
+    max_ctas,
 ):
     """Places the local rows of token `token` (`_place_rows`) for batches
     of at most `TILE` tokens, whose experts take one tile each, from the
@@ -275,12 +276,12 @@ def _place_token(
     tl.store(Rows + tl.sum(tl.where(below, sizes[None, :], 0), 1) + rank, dst, dst >= 0)
     expert_first = (rank == 0) & (local >= 0)
     tl.store(Tiles + tile, local, expert_first)
-    tl.store(Tiles + MAX_CTAS + tile, tile * TILE + count, expert_first)
+    tl.store(Tiles + max_ctas + tile, tile * TILE + count, expert_first)
     if token == 0:
         num_tiles = tl.sum((masks != 0).to(tl.int32), 0)
-        tl.store(Tiles + 2 * MAX_CTAS, num_tiles)
-        tl.store(Tiles + 2 * MAX_CTAS + 1, num_tiles * TILE)
-        tl.store(Tiles + 2 * MAX_CTAS + 2, tl.sum(sizes, 0))
+        tl.store(Tiles + 2 * max_ctas, num_tiles)
+        tl.store(Tiles + 2 * max_ctas + 1, num_tiles * TILE)
+        tl.store(Tiles + 2 * max_ctas + 2, tl.sum(sizes, 0))
     return dst
 
 
@@ -391,7 +392,7 @@ def _store_x(
 FUSED_ROUTING_MAX_TOKENS = 16
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["max_ctas", "T"])
 def _fused_route_kernel(
     X,
     GateWeight,
@@ -417,7 +418,7 @@ def _fused_route_kernel(
     NUM_LOCAL: tl.constexpr,
     LOCAL_POW2: tl.constexpr,
     TILE: tl.constexpr,
-    MAX_CTAS: tl.constexpr,
+    max_ctas,
     HEAD: tl.constexpr,
     TAIL: tl.constexpr,
     BM: tl.constexpr,
@@ -497,7 +498,7 @@ def _fused_route_kernel(
             token,
             TOPK,
             TILE,
-            MAX_CTAS,
+            max_ctas,
         )
         # The last program to get here resets the masks and counters: the
         # others have used them (the barrier follows the stores of the
@@ -515,7 +516,7 @@ def _fused_route_kernel(
             tl.store(Counters + _TOKENS_DONE, 0)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["max_ctas", "T"])
 def _route_tokens_kernel(
     Partials,
     Bias,
@@ -538,7 +539,8 @@ def _route_tokens_kernel(
     NUM_LOCAL: tl.constexpr,
     LOCAL_POW2: tl.constexpr,
     TILE: tl.constexpr,
-    MAX_CTAS: tl.constexpr,
+    max_ctas,
+    CTAS_POW2: tl.constexpr,
 ):
     # Selects a token's experts (stores their local index, -1: not local or
     # padding) and ranks its local rows within their experts (in ``Counts``,
@@ -562,7 +564,9 @@ def _route_tokens_kernel(
     tl.store(Weights + slots, weights)
     tl.debug_barrier()
     if tl.atomic_add(Counters + _TOKENS_DONE, 1, sem="acq_rel") == T - 1:
-        _place_experts(Counts, Starts, Tiles, NUM_LOCAL, LOCAL_POW2, TILE, MAX_CTAS)
+        _place_experts(
+            Counts, Starts, Tiles, NUM_LOCAL, LOCAL_POW2, TILE, max_ctas, CTAS_POW2
+        )
         tl.store(Counters + _TOKENS_DONE, 0)
 
 
@@ -689,7 +693,7 @@ def route(
             NUM_LOCAL=num_local,
             LOCAL_POW2=triton.next_power_of_2(num_local),
             TILE=plan.tile,
-            MAX_CTAS=plan.max_ctas,
+            max_ctas=plan.max_ctas,
             QUANTIZE=quantize,
             num_warps=4,
             num_stages=4,
@@ -723,7 +727,8 @@ def route(
         NUM_LOCAL=num_local,
         LOCAL_POW2=local_pow2,
         TILE=plan.tile,
-        MAX_CTAS=plan.max_ctas,
+        max_ctas=plan.max_ctas,
+        CTAS_POW2=plan.ctas_pow2,
         num_warps=4 if tokens <= 128 else 1,
     )
     _scatter_kernel[(tokens,)](

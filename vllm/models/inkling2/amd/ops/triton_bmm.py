@@ -25,10 +25,16 @@ _TILES = ((128, 16), (384, 32), (768, 64), (4096, 128), (1 << 31, 256))
 
 @dataclass(frozen=True)
 class ExpertPlan:
-    """Token tile and launched tiles (an upper bound) for a batch."""
+    """Token tile and launched tiles (an upper bound) for a batch.
+
+    `max_ctas` varies with the batch, so kernels take it at runtime: as a
+    constexpr, every new token count would compile new kernels (seconds per
+    prefill). `ctas_pow2` bounds it with a power of two that depends only on
+    the tile (the largest batch the tile serves), for vector widths."""
 
     tile: int
     max_ctas: int
+    ctas_pow2: int = 0
 
     @property
     def rows(self) -> int:
@@ -44,9 +50,17 @@ def expert_plan(
     if tile is None:
         tile = next(t for max_tokens, t in _TILES if tokens <= max_tokens)
     # Tiles if the local rows fill as many experts as possible, then pile up.
-    rows = tokens * topk
-    max_ctas = min(num_experts, rows) + (rows - min(num_experts, rows)) // tile
-    return ExpertPlan(tile, max_ctas)
+    max_ctas = _max_ctas(tokens * topk, num_experts, tile)
+    bound = max_ctas
+    max_tokens = next((m for m, t in _TILES if t == tile), None)
+    if max_tokens is not None and max_tokens < 1 << 31:
+        bound = max(bound, _max_ctas(max_tokens * topk, num_experts, tile))
+    return ExpertPlan(tile, max_ctas, triton.next_power_of_2(bound))
+
+
+def _max_ctas(rows: int, num_experts: int, tile: int) -> int:
+    # Tiles if the local rows fill as many experts as possible, then pile up.
+    return min(num_experts, rows) + (rows - min(num_experts, rows)) // tile
 
 
 @triton.jit
