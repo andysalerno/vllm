@@ -730,6 +730,8 @@ def route(
         max_ctas=plan.max_ctas,
         CTAS_POW2=plan.ctas_pow2,
         num_warps=4 if tokens <= 128 else 1,
+        # As the fused kernel: routing weights round the same for any batch.
+        enable_fp_fusion=False,
     )
     _scatter_kernel[(tokens,)](
         x,

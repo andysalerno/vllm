@@ -43,6 +43,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
 from ..configs import Inkling2ModelConfig
 from .ops.attention import (
+    gate_sink,
     gated_rel_attention,
     plan_decode_attention,
     rel_decode_attention,
@@ -379,23 +380,27 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         captured on a dummy batch and replayed for any batch of the same
         token count.
         """
+        num_tokens = q.shape[0]
+        q = q.view(num_tokens, self.num_heads, self.head_dim)
         attn_metadata = get_forward_context().attn_metadata
         layer_name, kv_cache = self._pass_cache(pass_idx)
         conv_state = self.conv_states[pass_idx]
-        if not isinstance(attn_metadata, dict) or kv_cache.numel() == 0:
-            output.zero_()
-            return
-        md = cast(FlashAttentionMetadata, attn_metadata[layer_name])
-        conv_md = conv_metadata(conv_state)
-        assert conv_md is not None
-        num_tokens = q.shape[0]
-        q = q.view(num_tokens, self.num_heads, self.head_dim)
-        key_cache, value_cache = self._split_kv_cache(kv_cache)
+        # Allocated before the metadata check: the memory profile's dummy run
+        # has none and must still count these and `gated_rel_attention`'s.
         clipped_q = q.new_empty(q.shape)
         # Sheared as `rel_attention` reads it (see attention_prologue).
         rel_logits = q.new_empty(
             (num_tokens + 128, self.num_heads, self.rel_extent + 256)
         )
+        if not isinstance(attn_metadata, dict) or kv_cache.numel() == 0:
+            out = q.new_zeros(q.shape, dtype=torch.float32)
+            lse = q.new_zeros((self.num_heads, num_tokens), dtype=torch.float32)
+            gate_sink(out, gate, lse.t(), sinks, output)
+            return
+        md = cast(FlashAttentionMetadata, attn_metadata[layer_name])
+        conv_md = conv_metadata(conv_state)
+        assert conv_md is not None
+        key_cache, value_cache = self._split_kv_cache(kv_cache)
         attention_prologue(
             q,
             r.view(num_tokens, self.num_heads, self.d_rel),

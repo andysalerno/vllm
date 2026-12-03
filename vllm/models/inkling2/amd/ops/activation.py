@@ -101,7 +101,9 @@ def _row_inputs(
     return row, gamma, w_amax
 
 
-@triton.jit
+# `NumRows` points into the routing tiles at an offset that follows the
+# batch: specializing on its alignment would compile a second variant.
+@triton.jit(do_not_specialize=["NumRows"])
 def _situ_quantize_kernel(
     X,
     Gammas,
