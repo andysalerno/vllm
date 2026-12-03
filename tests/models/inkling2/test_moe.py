@@ -496,11 +496,13 @@ def test_select_experts_matches_torch(dist_init, tokens: int):
 
 
 @pytest.mark.parametrize("tokens", [5, 200, 1100])
-def test_routing_is_deterministic(dist_init, tokens: int):
+def test_routing_is_deterministic(dist_init, monkeypatch, tokens: int):
     """Rows are placed within their experts by atomics, so their order may
     change between runs; the selected experts, routing weights and the output
     (combined in slot order) must not. The second run competes with a side
-    stream for the GPU to perturb the placement order."""
+    stream for the GPU to perturb the placement order. On ROCm, routing a few
+    tokens with the separate kernels instead of the fused one must not change
+    them either."""
     moe = _build_moe(FORMATS[0], _random_moe_weights(FORMATS[0]))
     x = torch.randn(tokens, 512, device="cuda").bfloat16()
     plan = moe.experts.plan(tokens)
@@ -521,6 +523,11 @@ def test_routing_is_deterministic(dist_init, tokens: int):
     torch.accelerator.synchronize()
     for a, b in zip(actual, expected):
         torch.testing.assert_close(a, b, atol=0, rtol=0)
+    route_module = import_module(f"{_PACKAGE}.ops.moe")
+    if _is_rocm and tokens <= route_module.FUSED_ROUTING_MAX_TOKENS:
+        monkeypatch.setattr(route_module, "FUSED_ROUTING_MAX_TOKENS", 0)
+        for a, b in zip(run(), expected):
+            torch.testing.assert_close(a, b, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("fmt", FORMATS)
@@ -843,6 +850,7 @@ def test_new_token_counts_reuse_compiled_kernels(dist_init, fmt: str, a16: bool)
         nvfp4_bmm._a16_gemm_kernel,
         nvfp4_bmm._a16_gemv_kernel,
         nvfp4_bmm._nvfp4_gemm_kernel,
+        _activation._situ_quantize_kernel,
     ]
 
     def compiled() -> int:
