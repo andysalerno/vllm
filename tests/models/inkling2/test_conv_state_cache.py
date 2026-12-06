@@ -125,7 +125,8 @@ def make_request(manager, request_id, token_ids):
 
 def prefill(manager, request):
     """Prefill a request after its prefix hit in CHUNK-token steps, ending a
-    step at a shared-prefix junction as the scheduler does."""
+    step at a shared-prefix junction as the scheduler does (each its own
+    scheduler step)."""
     kv_cache_manager = manager.kv
     computed, num_hit, request.shared_prefix_boundary = (
         kv_cache_manager.get_computed_blocks(request)
@@ -140,10 +141,12 @@ def prefill(manager, request):
         )
 
     num_new = chunk(num_hit)
+    kv_cache_manager.new_step_starts()
     assert kv_cache_manager.allocate_slots(request, num_new, num_hit, computed)
     request.num_computed_tokens = num_hit + num_new
     while request.num_computed_tokens < request.num_tokens:
         num_new = chunk(request.num_computed_tokens)
+        kv_cache_manager.new_step_starts()
         assert kv_cache_manager.allocate_slots(request, num_new)
         request.num_computed_tokens += num_new
     kv_cache_manager.free(request)
@@ -210,3 +213,25 @@ def test_shared_prompt_start_is_cached_at_the_junction(manager, num_shared):
         hit = assert_hit_reads_cached_conv_state(manager, request)
         assert hit == (0 if i == 1 else junction)
         prefill(manager, request)
+
+
+def test_same_step_copy_waits_for_the_conv_state(manager):
+    """A copy of a prompt that another request prefills in the same step would
+    hit blocks whose conv state that step's launch is still writing (it writes
+    and reads the state in one launch), so the copy waits a step, then hits."""
+    kv = manager.kv
+    prompt = list(range(3 * manager.alignment + 5))
+    first = make_request(manager, "0", prompt)
+    copy = make_request(manager, "1", prompt)
+
+    kv.new_step_starts()
+    computed, hit, _ = kv.get_computed_blocks(first)
+    assert kv.allocate_slots(first, len(prompt) - hit, hit, computed)
+    computed, hit, _ = kv.get_computed_blocks(copy)
+    assert hit == 3 * manager.alignment
+    assert kv.allocate_slots(copy, len(prompt) - hit, hit, computed) is None
+
+    kv.new_step_starts()
+    assert assert_hit_reads_cached_conv_state(manager, copy) == 3 * manager.alignment
+    computed, hit, _ = kv.get_computed_blocks(copy)
+    assert kv.allocate_slots(copy, len(prompt) - hit, hit, computed)

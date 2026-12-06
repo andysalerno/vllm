@@ -114,9 +114,13 @@ class Inkling2ConvState(InklingConvState):
         the scheduler ends a chunk at, as for plain sliding window.
         """
         spec = super().get_kv_cache_config(vllm_config).spec
+        # One launch writes the current tokens' conv inputs and reads the
+        # earlier ones (see `ops/sconv.py`): no hits on blocks other requests
+        # fill in the same step.
         return Inkling2ConvStateManager.layer_config(
             spec,
             sliding_window=self.sliding_window,
+            same_step_hits=False,
             tail_margin=CONV_TAIL_MARGIN,
             num_speculative_tokens=vllm_config.num_speculative_tokens,
             max_in_flight_steps=vllm_config.max_concurrent_batches,
