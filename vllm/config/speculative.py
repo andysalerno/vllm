@@ -652,7 +652,11 @@ class SpeculativeConfig:
 
     enable_adaptive_verification: bool = False
     """Whether to adaptively size the draft-verification budget from per-request
-    confidence. Currently only supported for method="dspark"."""
+    confidence."""
+
+    adaptive_verification_min_batch_size: int = Field(default=1, ge=1)
+    """Minimum number of scheduled requests for adaptive budget trimming.
+    Smaller batches keep all scheduled drafts that fit the sampler."""
 
     use_confidence_head: bool | None = None
     """Set to False to not build the draft checkpoint's confidence head, so
@@ -811,6 +815,7 @@ class SpeculativeConfig:
             "synthetic_acceptance_rates",
             "synthetic_acceptance_length",
             "enable_adaptive_verification",
+            "adaptive_verification_min_batch_size",
             "draft_early_exit",
             "draft_sample_method",
             "draft_temperature_scale",
