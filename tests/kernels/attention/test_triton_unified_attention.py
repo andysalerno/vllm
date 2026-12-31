@@ -514,6 +514,57 @@ def test_speculative_splitk_bf16_query_fp8_kv(monkeypatch):
     assert len(reduce_grids) == 1
 
 
+@pytest.mark.skipif(not attention.is_gfx1201, reason="R9700 verification launch")
+@pytest.mark.parametrize("window", [None, 2048])
+@torch.inference_mode()
+def test_gfx1201_verify_full_attention_only(window):
+    """A ragged 16-row verification batch splits global KV, not short windows."""
+    set_random_seed(0)
+    q_lens, kv_lens = [16, 3, 1, 0], [4099, 1027, 1024, 0]
+    with torch.device(DEVICE_TYPE):
+        q = torch.randn(sum(q_lens), 16, 128, dtype=torch.bfloat16)
+        k, v = torch.randn(32, 256, 1, 256, dtype=q.dtype).chunk(2, dim=-1)
+        table = torch.randint(32, (4, 17), dtype=torch.int32)
+        starts = torch.tensor([0, *q_lens]).cumsum(0, dtype=torch.int32)
+        lens = torch.tensor(kv_lens, dtype=torch.int32)
+        out = torch.empty_like(q)
+        maxima = torch.full((64, 16, 64), float("nan"))
+        unified_attention(
+            q,
+            k,
+            v,
+            out,
+            starts,
+            16,
+            lens,
+            max(kv_lens),
+            128**-0.5,
+            True,
+            (window - 1, 0) if window else (-1, -1),
+            table,
+            0.0,
+            None,
+            None,
+            None,
+            seq_threshold_3D=64,
+            num_par_softmax_segments=64,
+            softmax_segm_output=torch.empty((*maxima.shape, 128)),
+            softmax_segm_max=maxima,
+            softmax_segm_expsum=torch.empty_like(maxima),
+        )
+        if window is None:
+            assert torch.isfinite(maxima[: len(q), :, 0]).all()
+            # The same graph must handle both sides of the 1K boundary.
+            assert torch.isfinite(maxima[16:19, :, 1]).all()
+            assert maxima[19, :, 1].isnan().all()
+        else:
+            assert maxima.isnan().all()
+        ref = ref_paged_attn(
+            q.float(), k.float(), v.float(), q_lens, kv_lens, table, 128**-0.5, window
+        )
+        torch.testing.assert_close(out.float(), ref, atol=1.5e-2, rtol=1e-2)
+
+
 @triton.jit
 def _compute_clamped_mm_tile_bounds(
     output_ptr,

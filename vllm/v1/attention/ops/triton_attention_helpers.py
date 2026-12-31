@@ -149,6 +149,7 @@ def split_k_segment_layout(
     SLIDING_WINDOW: tl.constexpr,
     TILE_SIZE: tl.constexpr,
     WINDOW_SEGMENTS: tl.constexpr,
+    MIN_TILES_PER_SEGMENT: tl.constexpr = 1,
 ):
     """Split-K (3D) segment layout of one sequence.
 
@@ -168,6 +169,8 @@ def split_k_segment_layout(
         base_tile = 0
         num_tiles = cdiv_fn(seq_len, TILE_SIZE)
     tiles_per_segment = cdiv_fn(num_tiles, NUM_SEGMENTS)
+    if MIN_TILES_PER_SEGMENT > 1:
+        tiles_per_segment = tl.maximum(tiles_per_segment, MIN_TILES_PER_SEGMENT)
     num_active = cdiv_fn(num_tiles, tiles_per_segment)
     return base_tile, tiles_per_segment, num_active
 
