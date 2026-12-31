@@ -34,8 +34,10 @@ from vllm.v1.kv_cache_interface import KVQuantMode
 logger = init_logger(__name__)
 is_batch_invariant = envs.VLLM_BATCH_INVARIANT
 float8_info = torch.finfo(current_platform.fp8_dtype())
-# Longest per-request query (e.g. 1 + num_speculative_tokens) run by split-K.
+# Default limit for multi-query split-K.
 MAX_3D_QUERY_LEN = 8
+GFX1201_VERIFY_LEN = 16
+GFX1201_VERIFY_SEGMENTS = 64
 
 # RDNA launch tuning: TRITON_ATTN's launch configs for gfx1201 (RDNA4) and gfx1100
 # (RDNA3).
@@ -128,6 +130,18 @@ def _gfx1201_split_kv_segments(
     while not fp8_query and segments > 4 and segments * grid_fill > 128:
         segments //= 2
     return segments
+
+
+def gfx1201_verify_shape(num_heads, num_kv_heads, head_size, dtype, block_size):
+    """Glimmer TP2: only one KV head per rank to parallelize over."""
+    return (
+        is_gfx1201
+        and num_heads == 16
+        and num_kv_heads == 1
+        and head_size == 128
+        and dtype == torch.bfloat16
+        and block_size % 64 == 0
+    )
 
 
 def _gfx1201_split_kv_launch(head_size_padded, sliding_window, fp8_query, segments):
@@ -415,6 +429,7 @@ def kernel_unified_attention(
     v_cache_delta: tl.int64 = 0,
     K_ALIGN: tl.constexpr = 1,
     V_ALIGN: tl.constexpr = 1,
+    MIN_TILES_PER_SEGMENT: tl.constexpr = 1,
 ):
     # Strides as visible multiples of the alignment found by kv_tile_alignment,
     # and V addressed from K, let the K/V tile loads compile to vector loads.
@@ -469,7 +484,12 @@ def kernel_unified_attention(
 
     if IS_3D:
         segm_base_tile, tiles_per_segment, num_active_segments = split_k_segment_layout(
-            seq_len, NUM_SEGMENTS_PER_SEQ, SLIDING_WINDOW, TILE_SIZE, WINDOW_SEGMENTS
+            seq_len,
+            NUM_SEGMENTS_PER_SEQ,
+            SLIDING_WINDOW,
+            TILE_SIZE,
+            WINDOW_SEGMENTS,
+            MIN_TILES_PER_SEGMENT,
         )
         if segm_idx >= num_active_segments:
             return
@@ -880,6 +900,7 @@ def reduce_segments(
     # produced with (see kernel_unified_attention).
     WINDOW_SEGMENTS: tl.constexpr = False,
     SLIDING_WINDOW: tl.constexpr = 0,
+    MIN_TILES_PER_SEGMENT: tl.constexpr = 1,
 ):
     query_token_idx = tl.program_id(0)
     query_head_idx = tl.program_id(1)
@@ -899,7 +920,12 @@ def reduce_segments(
 
     # number of segments for this particular sequence
     _, _, act_num_segments = split_k_segment_layout(
-        seq_len, NUM_SEGMENTS_PER_SEQ, SLIDING_WINDOW, TILE_SIZE, WINDOW_SEGMENTS
+        seq_len,
+        NUM_SEGMENTS_PER_SEQ,
+        SLIDING_WINDOW,
+        TILE_SIZE,
+        WINDOW_SEGMENTS,
+        MIN_TILES_PER_SEGMENT,
     )
 
     # create masks for subsequent loads
@@ -1476,6 +1502,21 @@ def unified_attention(
     #    large-head path applies, or
     # 3. The number of Q blocks exceeds seq_threshold_3D, or
     # 4. Batch invariance is enabled
+    # Keep the 2K sliding windows on 2D. For global verification, four
+    # queries share each KV tile and the split grid fills the GPU at C1.
+    wide_verify = (
+        is_gfx1201
+        and max_seqlen_q == GFX1201_VERIFY_LEN
+        and num_seqs <= 4
+        and sliding_window_val == 0
+        and num_par_softmax_segments == GFX1201_VERIFY_SEGMENTS
+        and kv_quant_mode == KVQuantMode.NONE
+        and not use_td
+        and not use_rswa
+        and gfx1201_verify_shape(
+            num_query_heads, num_kv_heads, head_size, q.dtype, block_size
+        )
+    )
     use_3d = not (
         seq_threshold_3D is None
         or num_par_softmax_segments is None
@@ -1485,7 +1526,7 @@ def unified_attention(
         or (
             max_seqlen_q > 1
             and (
-                max_seqlen_q > MAX_3D_QUERY_LEN
+                (max_seqlen_q > MAX_3D_QUERY_LEN and not wide_verify)
                 or not use_causal
                 or use_per_seq_causal
                 or use_mm_prefix
@@ -1539,7 +1580,12 @@ def unified_attention(
             and grid_fill >= sw_2d_fill
         ):
             use_3d = False
-        if use_3d:
+        if use_3d and wide_verify:
+            BLOCK_M = 64
+            BLOCK_Q = BLOCK_M // num_queries_per_kv
+            total_num_q_blocks = q.shape[0] // BLOCK_Q + num_seqs
+            TILE_SIZE_DECODE, launch_num_warps, launch_num_stages = 32, 4, 1
+        elif use_3d:
             # Split-KV segment count and launch. The count depends only on the batch
             # size and the model shape, so it is fixed per CUDA graph.
             if is_gfx1201 and head_size_padded in _GFX1201_3D_HEADS:
@@ -1671,6 +1717,9 @@ def unified_attention(
     segm_max_ptr = softmax_segm_max if use_3d else None
     segm_expsum_ptr = softmax_segm_expsum if use_3d else None
     num_segments = num_par_softmax_segments if use_3d else 1
+    # Keep a single segment (and the 2D softmax tile order) through 1K.
+    # The actual length is read on device, including during graph replay.
+    min_tiles = 32 if wide_verify and use_3d else 1
 
     grid: tuple[Any, ...]
     if not use_3d:
@@ -1790,6 +1839,7 @@ def unified_attention(
         v_cache_delta=v_cache_delta,
         K_ALIGN=k_align,
         V_ALIGN=v_align,
+        MIN_TILES_PER_SEGMENT=min_tiles,
         **launch_kwargs,
     )
 
@@ -1814,5 +1864,6 @@ def unified_attention(
             NUM_SEGMENTS_PER_SEQ=num_par_softmax_segments,
             WINDOW_SEGMENTS=window_segments,
             SLIDING_WINDOW=sliding_window_val if window_segments else 0,
+            MIN_TILES_PER_SEGMENT=min_tiles,
             USE_FP8=output_scale is not None,
         )
