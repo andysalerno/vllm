@@ -51,6 +51,8 @@ vllm serve MiMo-V2.5-Pro-FP4-DFlash \
 
 Set `enable_adaptive_verification: false` to verify the full block for every request.
 
+If trimming costs throughput at low concurrency, keep adaptive verification enabled and set `adaptive_verification_min_batch_size` to `2` to trim only when at least two requests are scheduled together. Below the threshold the target verifies all scheduled drafts that fit the sampler's logit budget. The default (`1`) adapts at every batch size.
+
 ## Draft early exit
 
 Adaptive verification limits how many draft tokens are verified, but the drafter still produces all `num_speculative_tokens`. With `draft_early_exit`, an autoregressive drafter (EAGLE, MTP) also stops drafting once the next position is not worth its cost. The decision is made on the GPU, once per step for the whole batch. It is off by default. To use it:

@@ -342,9 +342,11 @@ class AdaptiveVerificationManager:
         max_total_logits: int,
         copy_admitted_drafts_to_host: bool = False,
         max_concurrent_batches: int = 2,
+        min_batch_size: int = 1,
     ):
         self.req_states = req_states
         self.num_speculative_steps = req_states.num_speculative_steps
+        self.min_batch_size = min_batch_size
         device = req_states.device
         self._copy_stream = new_d2h_stream(device)
 
@@ -639,7 +641,11 @@ class AdaptiveVerificationManager:
             ]
         )
         tokens_per_ms = num_tokens_to_estimated_accepted_tokens / costs
-        draft_budget = int(np.argmax(tokens_per_ms))
+        draft_budget = (
+            max_draft_budget
+            if num_reqs < self.min_batch_size
+            else int(np.argmax(tokens_per_ms))
+        )
         # For draft early exit: drafting one more position costs draft_cost_ms / k
         # (drafting time taken as linear in positions); it pays off if it adds at
         # least that much time's worth of tokens at this step's expected rate.
@@ -853,6 +859,7 @@ def maybe_create_adaptive_verification_manager(
             "speculative config, or use a backend that does."
         )
 
+    spec = vllm_config.speculative_config
     return AdaptiveVerificationManager(
         req_states,
         query_start_loc,
@@ -860,4 +867,5 @@ def maybe_create_adaptive_verification_manager(
         max_total_logits=max_total_logits,
         copy_admitted_drafts_to_host=copy_admitted_drafts_to_host,
         max_concurrent_batches=vllm_config.max_concurrent_batches,
+        min_batch_size=spec.adaptive_verification_min_batch_size if spec else 1,
     )

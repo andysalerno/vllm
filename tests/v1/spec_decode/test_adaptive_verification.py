@@ -12,6 +12,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from tests.config_utils import create_test_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import parallel_state
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
@@ -26,6 +27,7 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
 )
+from vllm.v1.worker.gpu.states import RequestState
 
 
 def make_manager(
@@ -34,6 +36,7 @@ def make_manager(
     num_reqs, num_steps = confidences.shape
     manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
     manager.num_speculative_steps = num_steps
+    manager.min_batch_size = 1
     manager._stale_confidences = [SimpleNamespace(np=confidences)]  # type: ignore[list-item]  # CPU-only confidence buffer.
     manager._stale_idx = 0
     manager.req_states = SimpleNamespace(
@@ -259,7 +262,7 @@ def test_manager_checks_target_varlen_cudagraph_bound(
             query_start_loc=object(),
             num_bonus_tokens=1,
             max_total_logits=1,
-            vllm_config=SimpleNamespace(max_concurrent_batches=2),
+            vllm_config=create_test_vllm_config(),
             target_layer_names={"target"},
             additional_attn_cg_support=additional,
         )
@@ -562,6 +565,30 @@ def test_compact_batch_preserves_totals_and_bounds():
     num_steps = manager.num_speculative_steps
     assert (compacted[:2] <= 1 + num_steps).all()
     assert compacted[2] == 40
+
+
+@pytest.mark.parametrize(("max_logits", "single_tokens"), [(6, 3), (2, 2)])
+def test_small_batch_keeps_scheduled_drafts_within_logit_limit(
+    max_logits, single_tokens
+):
+    device = torch.device("cuda")
+    states = RequestState(2, 32, 8, 2, 128, device)
+    manager = AdaptiveVerificationManager(
+        states,
+        torch.zeros(3, dtype=torch.int32, device=device),
+        num_bonus_tokens=1,
+        max_total_logits=max_logits,
+        min_batch_size=2,
+    )
+    for i in range(2):
+        states.add_request(str(i), 1, [1], 1, 8)
+    # Even one draft would be too expensive according to this cost curve.
+    manager.set_cost_curves([(1, 1.0), (2, 1.0)], [(1, 1.0), (2, 10.0), (3, 100.0)])
+    assert (
+        manager.get_num_tokens(np.array([3]), np.array([2]), np.array([1]))
+        == single_tokens
+    )
+    assert manager.get_num_tokens(np.array([3, 3]), np.array([2, 2]), np.arange(2)) == 2
 
 
 def test_budget_caps_at_one_rejection_sampler_chunk():
