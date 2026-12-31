@@ -514,6 +514,42 @@ def test_speculative_splitk_bf16_query_fp8_kv(monkeypatch):
     assert len(reduce_grids) == 1
 
 
+@pytest.mark.skipif(not attention.is_gfx1201, reason="R9700 prefill launch")
+@torch.inference_mode()
+def test_gfx1201_full_chunk_matches_two_half_chunks():
+    """Wider Q tiles must preserve the 32-key accumulation order at page edges."""
+    set_random_seed(0)
+    with torch.device(DEVICE_TYPE):
+        q = torch.randn(2048, 16, 128, dtype=torch.bfloat16)
+        k, v = torch.randn(32, 256, 1, 256, dtype=q.dtype).chunk(2, dim=-1)
+        table = torch.randperm(32, dtype=torch.int32).view(1, -1)
+
+        def run(query, length):
+            out = torch.empty_like(query)
+            unified_attention(
+                query,
+                k,
+                v,
+                out,
+                torch.tensor([0, len(query)], dtype=torch.int32),
+                len(query),
+                torch.tensor([length], dtype=torch.int32),
+                length,
+                128**-0.5,
+                True,
+                (-1, -1),
+                table,
+                0.0,
+                None,
+                None,
+                None,
+            )
+            return out
+
+        expected = torch.cat([run(q[:1024], 3075), run(q[1024:], 4099)])
+        torch.testing.assert_close(run(q, 4099), expected, atol=0, rtol=0)
+
+
 @pytest.mark.skipif(not attention.is_gfx1201, reason="R9700 verification launch")
 @pytest.mark.parametrize("window", [None, 2048])
 @torch.inference_mode()

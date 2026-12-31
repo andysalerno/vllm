@@ -44,7 +44,7 @@ from vllm.v1.attention.ops.triton_unified_attention import (
     GFX1201_VERIFY_LEN,
     GFX1201_VERIFY_SEGMENTS,
     MAX_3D_QUERY_LEN,
-    gfx1201_verify_shape,
+    gfx1201_gqa_shape,
     unified_attention,
 )
 from vllm.v1.kv_cache_interface import (
@@ -188,7 +188,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                 num_speculative_tokens + 1 == GFX1201_VERIFY_LEN
                 and vllm_config.scheduler_config.max_num_seqs <= 4
                 and kv_cache_spec.kv_quant_mode == KVQuantMode.NONE
-                and gfx1201_verify_shape(
+                and gfx1201_gqa_shape(
                     self.num_heads_q,
                     self.num_heads_kv,
                     self.headdim,

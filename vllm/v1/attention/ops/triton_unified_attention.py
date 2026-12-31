@@ -132,7 +132,7 @@ def _gfx1201_split_kv_segments(
     return segments
 
 
-def gfx1201_verify_shape(num_heads, num_kv_heads, head_size, dtype, block_size):
+def gfx1201_gqa_shape(num_heads, num_kv_heads, head_size, dtype, block_size):
     """Glimmer TP2: only one KV head per rank to parallelize over."""
     return (
         is_gfx1201
@@ -1397,6 +1397,23 @@ def unified_attention(
         config = _prefill_band_config(
             _GFX1201_2D_CONFIGS, head_size_padded, max_seqlen_q
         )
+        # Reuse global KV across eight queries on full Glimmer chunks,
+        # retaining the existing 32-key softmax tile order.
+        if (
+            max_seqlen_q == 2048
+            and num_seqs == 1
+            and sliding_window_val == 0
+            and use_causal
+            and not use_per_seq_causal
+            and not use_mm_prefix
+            and not use_rswa
+            and not use_td
+            and kv_quant_mode == KVQuantMode.NONE
+            and gfx1201_gqa_shape(
+                num_query_heads, num_kv_heads, head_size, q.dtype, block_size
+            )
+        ):
+            config = (128, 32, 8, 2)
         avg_query_len = q.shape[0] // max(num_seqs, 1)
         if (
             config is not None
@@ -1513,7 +1530,7 @@ def unified_attention(
         and kv_quant_mode == KVQuantMode.NONE
         and not use_td
         and not use_rswa
-        and gfx1201_verify_shape(
+        and gfx1201_gqa_shape(
             num_query_heads, num_kv_heads, head_size, q.dtype, block_size
         )
     )
