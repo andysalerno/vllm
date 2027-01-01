@@ -388,7 +388,10 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         # capture, which changes only the GEMM kernel, not its operands.
         md = get_forward_context().attn_metadata
         layer_md = md.get(self.prefix) if isinstance(md, dict) else None
-        decode = layer_md is not None and layer_md.num_prefill_tokens == 0
+        decode = (
+            layer_md is not None
+            and cast(FlashAttentionMetadata, layer_md).num_prefill_tokens == 0
+        )
         q, r, gate, sinks, k, v = self._project(x_q, x_k, x_v, decode)
         output = torch.empty(gate.shape, dtype=q.dtype, device=q.device)
         self._attention(
