@@ -564,6 +564,8 @@ def test_gfx1201_full_chunk_matches_two_half_chunks():
         (65, 16387, None, 32),
         (128, 16387, None, 16),
         (129, 16387, None, None),
+        (211, 16639, None, None),
+        (531, 16387, None, None),
         (65, 16387, 2048, None),
     ],
 )
@@ -578,31 +580,39 @@ def test_gfx1201_verify_and_short_prefill(query_len, history, window, segments):
         table = torch.randint(32, (4, triton.cdiv(history, 256)), dtype=torch.int32)
         starts = torch.tensor([0, *q_lens]).cumsum(0, dtype=torch.int32)
         lens = torch.tensor(kv_lens, dtype=torch.int32)
-        out = torch.empty_like(q)
-        maxima = torch.full((64, 16, 64), float("nan"))
-        unified_attention(
-            q,
-            k,
-            v,
-            out,
-            starts,
-            query_len,
-            lens,
-            max(kv_lens),
-            128**-0.5,
-            True,
-            (window - 1, 0) if window else (-1, -1),
-            table,
-            0.0,
-            None,
-            None,
-            None,
-            seq_threshold_3D=64,
-            num_par_softmax_segments=64,
-            softmax_segm_output=torch.empty((*maxima.shape, 128)),
-            softmax_segm_max=maxima,
-            softmax_segm_expsum=torch.empty_like(maxima),
-        )
+
+        def run(keys, values):
+            out = torch.empty_like(q)
+            maxima = torch.full((64, 16, 64), float("nan"))
+            unified_attention(
+                q,
+                keys,
+                values,
+                out,
+                starts,
+                query_len,
+                lens,
+                max(kv_lens),
+                128**-0.5,
+                True,
+                (window - 1, 0) if window else (-1, -1),
+                table,
+                0.0,
+                None,
+                None,
+                None,
+                seq_threshold_3D=64,
+                num_par_softmax_segments=64,
+                softmax_segm_output=torch.empty((*maxima.shape, 128)),
+                softmax_segm_max=maxima,
+                softmax_segm_expsum=torch.empty_like(maxima),
+            )
+            return out, maxima
+
+        out, maxima = run(k, v)
+        # Force the masked loop with the same segmentation and compare every row.
+        masked, _ = run(k.contiguous(), v.contiguous())
+        torch.testing.assert_close(out, masked, atol=0, rtol=0)
         if segments is not None:
             maxima = maxima.view(-1, 16, segments)
             assert torch.isfinite(maxima[: len(q), :, 0]).all()

@@ -598,8 +598,13 @@ def kernel_unified_attention(
         # All keys through the first query are visible to the whole Q block.
         # Only complete tiles qualify; the ordinary loop handles the diagonal.
         full_end = (context_len + q_block_local_idx * BLOCK_Q + 1) // TILE_SIZE
+        if IS_3D:
+            # A segment can end before the diagonal or lie wholly beyond it.
+            full_end = tl.maximum(loop_lo, tl.minimum(loop_hi, full_end))
+        # Pipeline loads in narrow Q blocks without reordering the softmax.
+        UNROLL: tl.constexpr = 4 if BLOCK_M == 64 else 1
         ROW: tl.constexpr = 2 * HEAD_SIZE
-        for j in range(0, full_end):
+        for j in tl.range(loop_lo, full_end, loop_unroll_factor=UNROLL):
             page = tl.load(
                 block_tables_ptr + block_table_offset + j * TILE_SIZE // BLOCK_SIZE
             ).to(tl.int64)
@@ -1421,7 +1426,7 @@ def unified_attention(
             _GFX1201_2D_CONFIGS, head_size_padded, max_seqlen_q
         )
         if (
-            1024 <= max_seqlen_q <= 2048
+            MAX_3D_QUERY_LEN < max_seqlen_q <= 2048
             and num_seqs <= 4
             and sliding_window_val == 0
             and use_causal
@@ -1447,7 +1452,7 @@ def unified_attention(
                 and not softcap
                 and sinks is None
             )
-            if gfx1201_full_tiles:
+            if gfx1201_full_tiles and max_seqlen_q >= 1024:
                 config = (128, 32, 8, 1)
             elif max_seqlen_q == 2048 and num_seqs == 1:
                 config = (128, 32, 8, 2)
@@ -1920,7 +1925,7 @@ def unified_attention(
         K_ALIGN=k_align,
         V_ALIGN=v_align,
         MIN_TILES_PER_SEGMENT=min_tiles,
-        GFX1201_FULL_TILES=gfx1201_full_tiles,
+        GFX1201_FULL_TILES=gfx1201_full_tiles and BLOCK_M >= 64,
         **launch_kwargs,
     )
 
