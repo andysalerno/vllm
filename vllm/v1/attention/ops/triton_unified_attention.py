@@ -430,6 +430,7 @@ def kernel_unified_attention(
     K_ALIGN: tl.constexpr = 1,
     V_ALIGN: tl.constexpr = 1,
     MIN_TILES_PER_SEGMENT: tl.constexpr = 1,
+    GFX1201_FULL_TILES: tl.constexpr = False,
 ):
     # Strides as visible multiples of the alignment found by kv_tile_alignment,
     # and V addressed from K, let the K/V tile loads compile to vector loads.
@@ -592,6 +593,27 @@ def kernel_unified_attention(
         seq_idx,
         segm_base_tile_or_0=segm_base_tile,
     )
+
+    if GFX1201_FULL_TILES:
+        # All keys through the first query are visible to the whole Q block.
+        # Only complete tiles qualify; the ordinary loop handles the diagonal.
+        full_end = (context_len + q_block_local_idx * BLOCK_Q + 1) // TILE_SIZE
+        ROW: tl.constexpr = 2 * HEAD_SIZE
+        for j in range(0, full_end):
+            page = tl.load(
+                block_tables_ptr + block_table_offset + j * TILE_SIZE // BLOCK_SIZE
+            ).to(tl.int64)
+            base = page * (BLOCK_SIZE * ROW)
+            offsets = (j * TILE_SIZE % BLOCK_SIZE + offs_t) * ROW
+            K = tl.load(key_cache_ptr + base + offsets[None, :] + offs_d[:, None])
+            V = tl.load(value_cache_ptr + base + offsets[:, None] + offs_d[None, :])
+            # Match the masked loop's FP32 score accumulation before softmax.
+            S = tl.zeros((BLOCK_M, TILE_SIZE), dtype=tl.float32)
+            S += score_scale * tl.dot(Q, K)
+            M, L, P, alpha = softmax_step(S, M, L)
+            acc = acc * alpha[:, None]
+            acc += tl.dot(P.to(V.dtype), V)
+        loop_lo = full_end
 
     # iterate through tiles (now limited to the sliding window range)
     for j in range(loop_lo, loop_hi):
@@ -1388,6 +1410,7 @@ def unified_attention(
     # batches with BLOCK_Q > 16 and an average query below 16 tokens, and for configs
     # with TILE_SIZE < 32 when the query is fp8.
     rdna_prefill_tile = None
+    gfx1201_full_tiles = False
     if (
         is_gfx1201
         and num_queries_per_kv <= 16
@@ -1397,11 +1420,9 @@ def unified_attention(
         config = _prefill_band_config(
             _GFX1201_2D_CONFIGS, head_size_padded, max_seqlen_q
         )
-        # Reuse global KV across eight queries on full Glimmer chunks,
-        # retaining the existing 32-key softmax tile order.
         if (
-            max_seqlen_q == 2048
-            and num_seqs == 1
+            1024 <= max_seqlen_q <= 2048
+            and num_seqs <= 4
             and sliding_window_val == 0
             and use_causal
             and not use_per_seq_causal
@@ -1413,7 +1434,23 @@ def unified_attention(
                 num_query_heads, num_kv_heads, head_size, q.dtype, block_size
             )
         ):
-            config = (128, 32, 8, 2)
+            # Glimmer TP2: one KV head with interleaved BF16 K/V rows.
+            row = 2 * head_size
+            gfx1201_full_tiles = (
+                k.dtype == v.dtype == q.dtype
+                and k.stride() == v.stride()
+                and k.stride(0) == block_size * row
+                and k.stride(1) == row
+                and k.stride(3) == 1
+                and not use_alibi_slopes
+                and not use_qq_bias
+                and not softcap
+                and sinks is None
+            )
+            if gfx1201_full_tiles:
+                config = (128, 32, 8, 1)
+            elif max_seqlen_q == 2048 and num_seqs == 1:
+                config = (128, 32, 8, 2)
         avg_query_len = q.shape[0] // max(num_seqs, 1)
         if (
             config is not None
@@ -1883,6 +1920,7 @@ def unified_attention(
         K_ALIGN=k_align,
         V_ALIGN=v_align,
         MIN_TILES_PER_SEGMENT=min_tiles,
+        GFX1201_FULL_TILES=gfx1201_full_tiles,
         **launch_kwargs,
     )
 

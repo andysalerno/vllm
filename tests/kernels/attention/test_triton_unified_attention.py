@@ -524,12 +524,12 @@ def test_gfx1201_full_chunk_matches_two_half_chunks():
         k, v = torch.randn(32, 256, 1, 256, dtype=q.dtype).chunk(2, dim=-1)
         table = torch.randperm(32, dtype=torch.int32).view(1, -1)
 
-        def run(query, length):
+        def run(query, length, keys, values):
             out = torch.empty_like(query)
             unified_attention(
                 query,
-                k,
-                v,
+                keys,
+                values,
                 out,
                 torch.tensor([0, len(query)], dtype=torch.int32),
                 len(query),
@@ -546,8 +546,11 @@ def test_gfx1201_full_chunk_matches_two_half_chunks():
             )
             return out
 
-        expected = torch.cat([run(q[:1024], 3075), run(q[1024:], 4099)])
-        torch.testing.assert_close(run(q, 4099), expected, atol=0, rtol=0)
+        # Separate contiguous K and V force the original masked tile loop.
+        expected = run(q, 4099, k.contiguous(), v.contiguous())
+        torch.testing.assert_close(run(q, 4099, k, v), expected, atol=0, rtol=0)
+        halves = torch.cat([run(q[:1024], 3075, k, v), run(q[1024:], 4099, k, v)])
+        torch.testing.assert_close(halves, expected, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not attention.is_gfx1201, reason="R9700 verification launch")
