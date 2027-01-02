@@ -5,7 +5,7 @@
 import asyncio
 
 import pytest
-from tokenizers import AddedToken, Tokenizer, models, normalizers, pre_tokenizers
+from tokenizers import AddedToken, Regex, Tokenizer, models, normalizers, pre_tokenizers
 from transformers import TokenizersBackend
 
 from tests.config_utils import create_test_vllm_config
@@ -79,6 +79,40 @@ def test_cap_zero_turns_the_cache_off():
         assert renderer._prefix_token_cache is None
     finally:
         renderer.shutdown()
+
+
+@pytest.mark.parametrize("extra", [None, "the another"])
+def test_single_message_word_boundary_reuse(monkeypatch, extra):
+    """Only reuse within a message when no added token can span the cut."""
+    monkeypatch.setattr(ptc, "_CUT_INTERVAL", 64)
+    monkeypatch.setattr(ptc, "VERIFY_FIRST", 0)
+    tok = _tokenizer()
+    tok._tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(ptc._O200K_SPLIT), behavior="isolated"),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    if extra:
+        tok._tokenizer.add_special_tokens([AddedToken(extra, normalized=False)])
+    cache = ptc.PrefixTokenCache.maybe_create(tok, CAP)
+    assert cache is not None
+    seen = []
+    real = cache._backend.encode_batch_fast
+
+    def counting(pieces, **kw):
+        seen.append(sum(map(len, pieces)))
+        return real(pieces, **kw)
+
+    cache._backend.encode_batch_fast = counting
+    prefix = "the and she's 123!\t \n" * 100
+    for suffix in ("the and", "the another", "the<|im_end|>", "then"):
+        text = prefix + suffix
+        assert cache.encode(text) == tok.encode(text, add_special_tokens=False)
+    if extra:
+        assert min(seen) >= len(prefix)
+    else:
+        assert max(seen[1:]) < 100
 
 
 def test_not_created_for_stripping_added_tokens():

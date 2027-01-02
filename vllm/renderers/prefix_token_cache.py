@@ -10,6 +10,8 @@ text equal the ids of its pieces cut right after any added token, concatenated.
 This cache keeps, for each recent long prompt, its ids and a rolling digest of the
 text at every such cut; a new prompt reuses the ids up to its deepest cut that a
 cached prompt shares and encodes only the rest, piece by piece.
+For Glimmer's o200k byte-level BPE we also cut long messages before
+selected spaces that are guaranteed pre-token boundaries.
 
 Measured on 600 InferenceX AgentX requests (MiniMax-M3.1, prompts p50 479K
 characters / 157K tokens): encode p50 152 -> 9 ms, p90 525 -> 103 ms, ids equal on
@@ -40,6 +42,45 @@ logger = init_logger(__name__)
 MIN_CHARS = 16384  # shorter prompts encode in a few ms
 VERIFY_FIRST = 8
 SUPERSEDE_FRACTION = 0.9  # see `encode`: a hit entry reused this much is dropped
+
+# An exact allowlist, not a heuristic about whitespace in arbitrary tokenizers.
+_O200K_SPLIT = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*"
+    r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+"
+    r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+    r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+_WORD_BREAK = re.compile(r"(?<=[A-Za-z]) (?=[A-Za-z])")
+_CUT_INTERVAL = 16384
+
+
+def _can_split_words(spec: dict, contents: list[str]) -> bool:
+    model = spec.get("model") or {}
+    return (
+        model.get("type") == "BPE"
+        and not model.get("dropout")
+        and _is_identity(spec.get("normalizer"))
+        and all(" " not in token for token in contents)
+        and spec.get("pre_tokenizer")
+        == {
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": {"Regex": _O200K_SPLIT},
+                    "behavior": "Isolated",
+                    "invert": False,
+                },
+                {
+                    "type": "ByteLevel",
+                    "add_prefix_space": False,
+                    "trim_offsets": True,
+                    "use_regex": False,
+                },
+            ],
+        }
+    )
 
 
 def _is_identity(normalizer: dict | None) -> bool:
@@ -83,9 +124,17 @@ def _may_overlap(contents: list[str]) -> bool:
 
 
 class PrefixTokenCache:
-    def __init__(self, backend, pattern: re.Pattern, max_tokens: int) -> None:
+    def __init__(
+        self,
+        backend,
+        pattern: re.Pattern,
+        max_tokens: int,
+        *,
+        split_words: bool = False,
+    ) -> None:
         self._backend = backend  # a private tokenizers.Tokenizer, no truncation
         self._pattern = pattern
+        self._split_words = split_words
         self._max_tokens = max_tokens  # cached ids, 4 bytes each
         self._lock = threading.Lock()
         self._entries: OrderedDict[int, tuple[array.array, list[bytes]]] = OrderedDict()
@@ -138,7 +187,9 @@ class PrefixTokenCache:
             len(contents),
             max_tokens,
         )
-        return cls(own, pattern, max_tokens)
+        return cls(
+            own, pattern, max_tokens, split_words=_can_split_words(spec_dict, contents)
+        )
 
     def applies(self, text: str) -> bool:
         return self.enabled and len(text) >= MIN_CHARS
@@ -146,6 +197,14 @@ class PrefixTokenCache:
     def encode(self, text: str) -> list[int]:
         """The ids of `text` encoded without special tokens."""
         cuts = [m.end() for m in self._pattern.finditer(text)]
+        if self._split_words and len(text) > _CUT_INTERVAL:
+            # In o200k a single space between ASCII letters belongs to the
+            # next word. No pre-token or added token can cross its left edge.
+            pos = _CUT_INTERVAL
+            while (m := _WORD_BREAK.search(text, pos)) is not None:
+                cuts.append(m.start())
+                pos = m.start() + _CUT_INTERVAL
+            cuts = sorted(set(cuts))
         h = hashlib.blake2b(digest_size=16)
         digests, prev = [], 0
         for c in cuts:
