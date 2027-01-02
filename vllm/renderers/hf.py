@@ -1204,11 +1204,25 @@ class BaseHfRenderer(BaseRenderer[_T]):
     def _tokenize_prompt(
         self, prompt: TextPrompt, params: TokenizeParams
     ) -> TokensPrompt:
+        tokenizer = self.get_tokenizer()
+        want_offsets = self._wants_offsets(prompt, params)
+        # Deferred chat tokenization can reuse the same cache as the template
+        # path. Keep HF's offset and truncation masks on the original path.
+        if (
+            self._prefix_token_cache is not None
+            and not want_offsets
+            and params.truncate_prompt_tokens is None
+            and not params.add_special_tokens
+            and not getattr(tokenizer, "sanitize_control_tokens", False)
+            and not prompt.get("multi_modal_data")
+            and not prompt.get("multi_modal_uuids")
+        ):
+            return super()._tokenize_prompt(prompt, params)
         return tokenize_prompt(
-            self.get_tokenizer(),
+            tokenizer,
             prompt,
             params,
-            want_offsets=self._wants_offsets(prompt, params),
+            want_offsets=want_offsets,
         )
 
     def _detokenize_prompt(self, prompt: TokensPrompt) -> TokensPrompt:

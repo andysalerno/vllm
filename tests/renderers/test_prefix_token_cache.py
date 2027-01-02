@@ -15,6 +15,7 @@ from vllm.renderers import prefix_token_cache as ptc
 from vllm.renderers.chat_utils import ConversationMessage
 from vllm.renderers.hf import HfRenderer, safe_apply_chat_template
 from vllm.tokenizers import get_tokenizer
+from vllm.tokenizers.hf import get_cached_tokenizer
 
 SPECIALS = ["<|im_start|>", "<|im_end|>", "<think>", "</think>"]
 CAP = 32 << 20  # the --renderer-prefix-token-cache-tokens default
@@ -206,6 +207,41 @@ def _conversations(n: int) -> list[list[ConversationMessage]]:
         out.append(list(messages))
         messages.append({"role": "assistant", "content": f"<think>x</think>and {i}"})
     return out
+
+
+@pytest.mark.asyncio
+async def test_deferred_chat_tokenization_reuses_previous_turn():
+    """Normal online chat renders text before tokenizing it in a worker."""
+    tok = get_cached_tokenizer(_tokenizer())
+    renderer = HfRenderer(
+        create_test_vllm_config(
+            model_config_kwargs={"hf_overrides": {"max_position_embeddings": 32768}},
+            device_config=DeviceConfig(device="cpu"),
+        ),
+        tok,
+    )
+    params = ChatParams(
+        chat_template=CHAT_TEMPLATE,
+        chat_template_kwargs={"add_generation_prompt": True},
+    )
+    try:
+        cache = renderer._prefix_token_cache
+        assert cache is not None
+        messages = _conversations(2)[-1]
+        messages[0]["content"] = "the and " * 2200
+        for turn in (messages[:1], messages):
+            _, inputs = await renderer.render_chat_async([turn], params)
+            expected = tok.apply_chat_template(
+                turn,
+                chat_template=CHAT_TEMPLATE,
+                add_generation_prompt=True,
+                return_dict=False,
+            )
+            assert inputs[0]["prompt_token_ids"] == expected
+            # A hit supersedes the first turn rather than caching both copies.
+            assert len(cache._entries) == 1
+    finally:
+        renderer.shutdown()
 
 
 @pytest.fixture(scope="module")
