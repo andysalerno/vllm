@@ -184,14 +184,15 @@ for _m in (15, 16, 30, 32, 45, 48, 60, 64):
     _GLIMMER_TILES[_m, 101024, 6656] = (
         (16, 32, 128, 2) if _m <= 16 else (32, 128, 64, 4)
     )
+_GLIMMER_PROJECTIONS = {
+    (2304, 6656),
+    (2048, 6656),
+    (6656, 2048),
+    (19968, 6656),
+    (6656, 9984),
+}
 for _m in (1024, 2048):
-    for _n, _k in (
-        (2304, 6656),
-        (2048, 6656),
-        (6656, 2048),
-        (19968, 6656),
-        (6656, 9984),
-    ):
+    for _n, _k in _GLIMMER_PROJECTIONS:
         _GLIMMER_TILES[_m, _n, _k] = (128, 128, 64, 4)
 _GLIMMER_TILES[1024, 2304, 6656] = (64, 128, 64, 4)
 
@@ -267,6 +268,13 @@ def triton_w8a16_gemm(
         from vllm.platforms.rocm import on_gfx1201
 
         tile = _GLIMMER_TILES.get((M, N, K))
+        if tile is None and (N, K) in _GLIMMER_PROJECTIONS:
+            # The K loop computes every row of the last tile, even padding.
+            # Use narrower tiles for short prefills with a half-empty tail.
+            if 64 < M <= 160 and 0 < M % 64 <= 32:
+                tile = (32, 64, 64, 4)
+            elif 160 < M <= 832 and 0 < M % 128 <= 64:
+                tile = (64, 128, 64, 4)
         if tile is not None and on_gfx1201():
             bm, bn, bk, warps = tile
             config = dict(

@@ -28,7 +28,7 @@ from vllm.model_executor.layers.quantization.online.int8 import (  # noqa: E402
     quantize_int8_to_mp_layout,
 )
 from vllm.model_executor.utils import set_weight_attrs  # noqa: E402
-from vllm.platforms.rocm import on_gfx1x  # noqa: E402
+from vllm.platforms.rocm import on_gfx1x, on_gfx1201  # noqa: E402
 from vllm.scalar_type import scalar_types  # noqa: E402
 
 MAX_SKINNY_BATCH_SIZE = w8a16.MAX_SKINNY_BATCH_SIZE
@@ -187,6 +187,22 @@ def test_triton_w8a16_matches_reference(M, group_size):
     out = w8a16.triton_w8a16_gemm(x, q, scale)
 
     _assert_close(out, _reference(x, q, scale, None), torch.bfloat16)
+
+
+@pytest.mark.skipif(not on_gfx1201(), reason="Glimmer TP2 prefill tiles")
+@pytest.mark.parametrize(
+    "m,n,k",
+    [(65, 2304, 6656), (129, 19968, 6656), (192, 6656, 9984), (531, 6656, 2048)],
+)
+def test_ragged_glimmer_prefill_matches_default_tiles(m, n, k):
+    """Narrowing the last partial M tile must not perturb the K reduction."""
+    set_random_seed(0)
+    x = torch.randn(m, k, device=device, dtype=torch.bfloat16)
+    q = torch.randint(-128, 128, (n, k), device=device, dtype=torch.int8)
+    scale = torch.rand(n, device=device, dtype=x.dtype) * 0.002
+    ref = w8a16.triton_w8a16_gemm(x, q, scale, config=w8a16._get_config(m))
+    out = w8a16.triton_w8a16_gemm(x, q, scale)
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
 
 
 @requires_gfx1x
