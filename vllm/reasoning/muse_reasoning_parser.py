@@ -32,6 +32,9 @@ _TRAILING_RECIPIENT_RE = re.compile(r"to=(?P<recipient>[^\s<]+)\s*$")
 _FUNCTION_CALLS_OPEN = "<atem:function_calls>"
 _REASONING_OPEN = "to=self<|message|>"
 _ASSISTANT_TURN_OPEN = "<|start|>assistant"
+# On shorter Glimmer prompts, earlier admission can co-batch four prefills
+# and raise mean time to first token more than the decode shortcut saves.
+_GLIMMER_LONG_PROMPT = 128 * 1024
 # A channel header: ``to=<recipient><|message|>`` where recipient is ``self``
 # (reasoning), ``user`` (final answer) or ``<tool>[.<fn>]`` (tool call).
 _CHANNEL_HEADER_RE = re.compile(r"to=(?P<recipient>[^\s<]+)<\|message\|>")
@@ -188,7 +191,7 @@ class MuseReasoningParser(ReasoningParser):
             # Glimmer scopes tool detection to text after the last assistant
             # opener. With a byte-level decoder its ASCII suffix is independent
             # of the prefix, so a fresh turn needs no full prompt decode.
-            if self._glimmer_compat and len(input_ids) > 2:
+            if self._glimmer_compat and len(input_ids) >= _GLIMMER_LONG_PROMPT:
                 backend = getattr(self.model_tokenizer, "backend_tokenizer", None)
                 if (
                     isinstance(getattr(backend, "decoder", None), ByteLevel)

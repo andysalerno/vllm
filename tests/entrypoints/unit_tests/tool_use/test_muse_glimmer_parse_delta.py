@@ -107,7 +107,7 @@ def _assert_no_framing(text):
 def test_long_prompt_tool_handoff_depends_on_current_turn(parser_cls, tok):
     parser = parser_cls(tok)
     call = ' to=search<|message|><atem:invoke name="search">'
-    history = PROMPT + call + " result" * 4096 + "<|eot|>"
+    history = PROMPT + call + " result" * (128 * 1024) + "<|eot|>"
     for text, ended in [
         (history, True),
         (history + PROMPT, False),
