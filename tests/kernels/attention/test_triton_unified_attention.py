@@ -551,16 +551,28 @@ def test_gfx1201_full_chunk_matches_two_half_chunks():
 
 
 @pytest.mark.skipif(not attention.is_gfx1201, reason="R9700 verification launch")
-@pytest.mark.parametrize("window", [None, 2048])
+@pytest.mark.parametrize(
+    ("query_len", "history", "window", "segments"),
+    [
+        (16, 4099, None, 64),
+        (16, 4099, 2048, None),
+        (22, 8195, None, None),
+        (22, 16387, None, 64),
+        (65, 16387, None, 32),
+        (128, 16387, None, 16),
+        (129, 16387, None, None),
+        (65, 16387, 2048, None),
+    ],
+)
 @torch.inference_mode()
-def test_gfx1201_verify_full_attention_only(window):
-    """A ragged 16-row verification batch splits global KV, not short windows."""
+def test_gfx1201_verify_and_short_prefill(query_len, history, window, segments):
+    """Ragged verification and follow-ups share scratch; windows stay unsplit."""
     set_random_seed(0)
-    q_lens, kv_lens = [16, 3, 1, 0], [4099, 1027, 1024, 0]
+    q_lens, kv_lens = [query_len, 3, 1, 0], [history, 1027, 1024, 0]
     with torch.device(DEVICE_TYPE):
         q = torch.randn(sum(q_lens), 16, 128, dtype=torch.bfloat16)
         k, v = torch.randn(32, 256, 1, 256, dtype=q.dtype).chunk(2, dim=-1)
-        table = torch.randint(32, (4, 17), dtype=torch.int32)
+        table = torch.randint(32, (4, triton.cdiv(history, 256)), dtype=torch.int32)
         starts = torch.tensor([0, *q_lens]).cumsum(0, dtype=torch.int32)
         lens = torch.tensor(kv_lens, dtype=torch.int32)
         out = torch.empty_like(q)
@@ -571,7 +583,7 @@ def test_gfx1201_verify_full_attention_only(window):
             v,
             out,
             starts,
-            16,
+            query_len,
             lens,
             max(kv_lens),
             128**-0.5,
@@ -588,11 +600,12 @@ def test_gfx1201_verify_full_attention_only(window):
             softmax_segm_max=maxima,
             softmax_segm_expsum=torch.empty_like(maxima),
         )
-        if window is None:
+        if segments is not None:
+            maxima = maxima.view(-1, 16, segments)
             assert torch.isfinite(maxima[: len(q), :, 0]).all()
             # The same graph must handle both sides of the 1K boundary.
-            assert torch.isfinite(maxima[16:19, :, 1]).all()
-            assert maxima[19, :, 1].isnan().all()
+            assert torch.isfinite(maxima[query_len : query_len + 3, :, 1]).all()
+            assert maxima[query_len + 3, :, 1].isnan().all()
         else:
             assert maxima.isnan().all()
         ref = ref_paged_attn(

@@ -1519,9 +1519,8 @@ def unified_attention(
     #    large-head path applies, or
     # 3. The number of Q blocks exceeds seq_threshold_3D, or
     # 4. Batch invariance is enabled
-    gfx1201_verify = (
+    gfx1201_gqa = (
         is_gfx1201
-        and max_seqlen_q == GFX1201_VERIFY_LEN
         and num_seqs <= 4
         and num_par_softmax_segments == GFX1201_VERIFY_SEGMENTS
         and kv_quant_mode == KVQuantMode.NONE
@@ -1534,7 +1533,22 @@ def unified_attention(
             num_query_heads, num_kv_heads, head_size, q.dtype, block_size
         )
     )
-    wide_verify = gfx1201_verify and sliding_window_val == 0
+    gfx1201_verify = gfx1201_gqa and max_seqlen_q == GFX1201_VERIFY_LEN
+    # Short follow-ups on long prefixes have too few query tiles to fill
+    # the GPU. Use the verification grid (four query positions per tile).
+    short_prefill = (
+        gfx1201_gqa
+        and sliding_window_val == 0
+        and MAX_3D_QUERY_LEN < max_seqlen_q <= 128
+        and q.shape[0] <= 256
+        and max_seqlen_k >= 16 * 1024
+    )
+    wide_split = (gfx1201_verify and sliding_window_val == 0) or short_prefill
+    q_blocks = num_seqs * triton.cdiv(max_seqlen_q, BLOCK_Q)
+    if short_prefill:
+        q_blocks = min(
+            num_seqs * triton.cdiv(max_seqlen_q, 4), q.shape[0] // 4 + num_seqs
+        )
     use_3d = not (
         seq_threshold_3D is None
         or num_par_softmax_segments is None
@@ -1544,19 +1558,27 @@ def unified_attention(
         or (
             max_seqlen_q > 1
             and (
-                (max_seqlen_q > MAX_3D_QUERY_LEN and not wide_verify)
+                (max_seqlen_q > MAX_3D_QUERY_LEN and not wide_split)
                 or not use_causal
                 or use_per_seq_causal
                 or use_mm_prefix
                 or tuned_large_head
             )
         )
-        or num_seqs * triton.cdiv(max_seqlen_q, BLOCK_Q) > seq_threshold_3D
+        or q_blocks > seq_threshold_3D
         or is_batch_invariant
     )
-    if use_3d and softmax_segm_max.shape[0] < q.shape[0]:
-        logger.debug_once("Split-K scratch rows < query tokens; using 2D.")
-        use_3d = False
+    if use_3d:
+        rows = softmax_segm_max.shape[0]
+        if short_prefill:
+            # Both kernels address flat scratch by token, head and segment.
+            # Trade segments for rows without reserving any more KV memory.
+            while rows < q.shape[0] and num_par_softmax_segments > 16:
+                rows *= 2
+                num_par_softmax_segments //= 2
+        if rows < q.shape[0]:
+            logger.debug_once("Split-K scratch rows < query tokens; using 2D.")
+            use_3d = False
 
     if current_platform.is_cuda() and not is_batch_invariant and head_size == 512:
         hd512_cfg = _select_gemma_cuda_hd512_config(
@@ -1598,7 +1620,7 @@ def unified_attention(
             and grid_fill >= sw_2d_fill
         ):
             use_3d = False
-        if use_3d and wide_verify:
+        if use_3d and wide_split:
             BLOCK_M = 64
             BLOCK_Q = BLOCK_M // num_queries_per_kv
             total_num_q_blocks = q.shape[0] // BLOCK_Q + num_seqs
@@ -1740,7 +1762,7 @@ def unified_attention(
     num_segments = num_par_softmax_segments if use_3d else 1
     # Keep a single segment (and the 2D softmax tile order) through 1K.
     # The actual length is read on device, including during graph replay.
-    min_tiles = 32 if wide_verify and use_3d else 1
+    min_tiles = 32 if wide_split and use_3d else 1
 
     grid: tuple[Any, ...]
     if not use_3d:
