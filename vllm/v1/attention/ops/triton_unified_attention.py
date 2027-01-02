@@ -1519,21 +1519,22 @@ def unified_attention(
     #    large-head path applies, or
     # 3. The number of Q blocks exceeds seq_threshold_3D, or
     # 4. Batch invariance is enabled
-    # Keep the 2K sliding windows on 2D. For global verification, four
-    # queries share each KV tile and the split grid fills the GPU at C1.
-    wide_verify = (
+    gfx1201_verify = (
         is_gfx1201
         and max_seqlen_q == GFX1201_VERIFY_LEN
         and num_seqs <= 4
-        and sliding_window_val == 0
         and num_par_softmax_segments == GFX1201_VERIFY_SEGMENTS
         and kv_quant_mode == KVQuantMode.NONE
         and not use_td
         and not use_rswa
+        and use_causal
+        and not use_per_seq_causal
+        and not use_mm_prefix
         and gfx1201_gqa_shape(
             num_query_heads, num_kv_heads, head_size, q.dtype, block_size
         )
     )
+    wide_verify = gfx1201_verify and sliding_window_val == 0
     use_3d = not (
         seq_threshold_3D is None
         or num_par_softmax_segments is None
@@ -1685,6 +1686,9 @@ def unified_attention(
                     )
                     if config is not None:
                         TILE_SIZE_PREFILL, launch_num_warps, launch_num_stages = config
+            elif gfx1201_verify and sliding_window_val == 2048 and chunk_lookback < 0:
+                # Pipeline the window's KV loads without changing its softmax tiles.
+                launch_num_warps, launch_num_stages = 4, 3
             elif is_gfx1201 and max_seqlen_q == 1 and q.element_size() <= 2:
                 # an fp8 query needs TILE_SIZE >= 32 (fp8 P @ V dot)
                 config = _decode_2d_config(
