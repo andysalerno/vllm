@@ -104,6 +104,20 @@ def _assert_no_framing(text):
         assert f not in text, f"framing {f!r} leaked: {text!r}"
 
 
+def test_long_prompt_tool_handoff_depends_on_current_turn(parser_cls, tok):
+    parser = parser_cls(tok)
+    call = ' to=search<|message|><atem:invoke name="search">'
+    history = PROMPT + call + " result" * 4096 + "<|eot|>"
+    for text, ended in [
+        (history, True),
+        (history + PROMPT, False),
+        (history + PROMPT + call, True),
+        (history + PROMPT + " to=self<|message|>example <atem:invoke", False),
+    ]:
+        ids = tok.encode(text, add_special_tokens=False)
+        assert parser.is_reasoning_end(ids) is ended
+
+
 def test_parse_delta_no_tools_reasoning_then_answer(parser_cls, tok):
     # The core regression: reasoning phase must stay active for a no-tools turn.
     reasoning, content, tools = _drive(

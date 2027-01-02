@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Sequence
 
 import regex as re
+from tokenizers.decoders import ByteLevel
 
 from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
@@ -184,6 +185,17 @@ class MuseReasoningParser(ReasoningParser):
         never flips the phase.
         """
         try:
+            # Glimmer scopes tool detection to text after the last assistant
+            # opener. With a byte-level decoder its ASCII suffix is independent
+            # of the prefix, so a fresh turn needs no full prompt decode.
+            if self._glimmer_compat and len(input_ids) > 2:
+                backend = getattr(self.model_tokenizer, "backend_tokenizer", None)
+                if (
+                    isinstance(getattr(backend, "decoder", None), ByteLevel)
+                    and self.model_tokenizer.decode(input_ids[-2:])
+                    == _ASSISTANT_TURN_OPEN
+                ):
+                    return False
             text = self.model_tokenizer.decode(input_ids)
         except Exception:
             return False
